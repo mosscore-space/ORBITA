@@ -119,6 +119,19 @@ function mergeIntoState(parsed){
     itGroup.places.push(usdPlace);
   }
   applyPlaceToMatchingTransactions(itGroup.id, usdPlace.id, null);
+  // one-time: every credit transaction already recognized as income
+  // (isIncome, from a code in Settings' income codes) but still untagged
+  // gets tagged "Salary" automatically — covers statements imported before
+  // this existed. New ones are tagged live from here on (see commitImport /
+  // openNewTxModal), and purpose is always left for you to pick by hand.
+  const { group: incomeGroup, place: salaryPlace } = findOrCreateSalaryPlace();
+  for(const acc of (state.accounts||[])){
+    for(const tx of (acc.transactions||[])){
+      if(tx.credit>0 && tx.isIncome && !tx.tagGroupId){
+        tx.tagGroupId = incomeGroup.id; tx.placeId = salaryPlace.id;
+      }
+    }
+  }
 }
 function loadLocal(){
   try{
@@ -337,6 +350,7 @@ function applyPlaceToMatchingTransactions(groupId, placeId, purposeId){
         tx.tagGroupId = groupId;
         tx.placeId = placeId;
         if(purposeId && !tx.purposeId) tx.purposeId = purposeId;
+        linkTxToLiabilityIfTagged(acc, tx);
         count++;
       }
     }
@@ -397,10 +411,18 @@ function findTxInAccount(accId, txId){
 // already there, so nothing is ever double-counted. Safe to re-run any
 // time: it always skips a transaction already linked to ANY liability
 // (whether by this sweep or by "Log payment" merging with a real import).
+// Every transaction id already claimed by some liability's payment history —
+// whether logged by hand, found by the account-number/code sweep below, or
+// linked because its tag maps to a liability (linkTxToLiabilityIfTagged) —
+// so nothing is ever attached to more than one payment record.
+function liabilityLinkedTxIds(){
+  const set = new Set();
+  for(const l of state.liabilities) for(const p of (l.payments||[])) if(p.txId) set.add(p.txId);
+  return set;
+}
 function linkLiabilityPaymentsByAccountNumber(){
   let count = 0;
-  const linkedElsewhere = new Set();
-  for(const l of state.liabilities) for(const p of (l.payments||[])) if(p.txId) linkedElsewhere.add(p.txId);
+  const linkedElsewhere = liabilityLinkedTxIds();
   for(const l of state.liabilities){
     const needle = (l.accountNumber||'').trim().toUpperCase();
     const codeNeedle = (l.matchCode||'').trim().toUpperCase();
@@ -419,6 +441,60 @@ function linkLiabilityPaymentsByAccountNumber(){
         if(!l.trackingMode && l.totalPaid > l.principal) l.interestPaid = l.totalPaid - l.principal;
         linkedElsewhere.add(tx.id);
         count++;
+      }
+    }
+  }
+  return count;
+}
+
+// A tag PLACE can be associated with a specific liability (set in Settings,
+// next to that place). From then on, tagging any transaction with that place
+// — by hand, via the retroactive "Apply" sweep, or automatically on import —
+// is treated as a payment against that liability: a payment record is
+// attached to the existing transaction (never a new one) and Remaining drops
+// accordingly. Only debits count, and a transaction already linked to any
+// liability (by any mechanism) is left alone. Returns true if it linked.
+function linkTxToLiabilityIfTagged(acc, tx){
+  if(!tx || !(tx.debit>0) || !tx.placeId || !tx.tagGroupId) return false;
+  const g = state.tagGroups.find(x=>x.id===tx.tagGroupId);
+  const place = g && (g.places||[]).find(p=>p.id===tx.placeId);
+  if(!place || !place.linkedLiabilityId) return false;
+  const l = state.liabilities.find(x=>x.id===place.linkedLiabilityId);
+  if(!l) return false;
+  if(liabilityLinkedTxIds().has(tx.id)) return false;
+  l.payments = l.payments || [];
+  l.payments.push({ id: uid('pay'), date: tx.date, amount: tx.debit, accountId: acc.id, txId: tx.id, autoLinked: true, viaPlaceTag: true });
+  l.totalPaid = (l.totalPaid||0) + tx.debit;
+  if(!l.trackingMode && l.totalPaid > l.principal) l.interestPaid = l.totalPaid - l.principal;
+  return true;
+}
+// The reverse: if a transaction loses the place that had it linked to a
+// liability (re-tagged, cleared, or that place deleted), the payment record
+// that link created should go too — but only one created THIS way (a manual
+// "Log payment" or the account-number sweep stays untouched).
+function unlinkTxFromLiabilityIfPlaceTagged(tx){
+  if(!tx) return false;
+  for(const l of state.liabilities){
+    const idx = (l.payments||[]).findIndex(p=>p.txId===tx.id && p.viaPlaceTag);
+    if(idx > -1){
+      const p = l.payments[idx];
+      l.payments.splice(idx,1);
+      l.totalPaid = Math.max(0, (l.totalPaid||0) - p.amount);
+      if(!l.trackingMode) l.interestPaid = Math.max(0, l.totalPaid - l.principal);
+      return true;
+    }
+  }
+  return false;
+}
+// When a place is first linked to a liability (or re-linked), transactions
+// already tagged with it — past imports included — should count too, not
+// just ones tagged from now on.
+function linkExistingTaggedTxToLiability(groupId, placeId){
+  let count = 0;
+  for(const acc of state.accounts){
+    for(const tx of liveTx(acc)){
+      if(tx.tagGroupId===groupId && tx.placeId===placeId){
+        if(linkTxToLiabilityIfTagged(acc, tx)) count++;
       }
     }
   }
@@ -483,6 +559,25 @@ function autoTagForDescription(desc){
 function isIncomeCode(code){
   if(!code) return false;
   return state.settings.incomeCodes.some(c => c.toLowerCase() === code.toLowerCase());
+}
+// Credit transactions recognized as income had no tag at all — just the
+// "income" badge, with nothing to click into. This gives them one
+// automatically: a "Salary" place under an "Income" tag group (created once,
+// reused after), so there's always something there. Purpose is still left
+// for you to pick by hand, same as everywhere else.
+function findOrCreateSalaryPlace(){
+  let group = state.tagGroups.find(g => g.name === 'Income');
+  if(!group){
+    group = { id: uid('tg'), name:'Income', savings:false, excludeFromSpending:false, places:[], purposes:[] };
+    state.tagGroups.push(group);
+  }
+  group.places = group.places || [];
+  let place = group.places.find(p => p.name === 'Salary');
+  if(!place){
+    place = { id: uid('te'), name:'Salary', matches:[] };
+    group.places.push(place);
+  }
+  return { group, place };
 }
 function isExcludedFromSpending(tx){
   if(!tx.tagGroupId) return false;
@@ -611,6 +706,50 @@ function confirmDialog(title, msg, onYes, yesLabel, danger){
   document.getElementById('confirm-yes-btn').onclick = () => { closeModal(); onYes(); };
 }
 
+// Like confirmDialog, but for the "possible duplicate" warning specifically:
+// adds a "Link to existing" option alongside Cancel / Add-anyway, so a real
+// duplicate never has to become two separate transactions. If more than one
+// existing transaction matches, a chooser lets you pick which one.
+function duplicateConfirmDialog(title, msg, linkCandidates, onAddAnyway, addLabel, onLink){
+  if(!linkCandidates || !linkCandidates.length){
+    confirmDialog(title, msg, onAddAnyway, addLabel);
+    return;
+  }
+  openModal(`
+    <div class="modal-head"><div class="modal-title">${escapeHtml(title)}</div></div>
+    <div class="muted" style="font-size:13.5px;line-height:1.55">${msg}</div>
+    <div class="modal-actions">
+      <button class="btn ghost" data-action="closeModal">Cancel</button>
+      <button class="btn ghost" id="dup-link-btn">Link to existing…</button>
+      <button class="btn primary" id="dup-add-btn">${addLabel||'Add anyway'}</button>
+    </div>
+  `);
+  document.getElementById('dup-add-btn').onclick = () => { closeModal(); onAddAnyway(); };
+  document.getElementById('dup-link-btn').onclick = () => {
+    if(linkCandidates.length === 1){ closeModal(); onLink(linkCandidates[0]); }
+    else openDuplicateChooser(linkCandidates, onLink);
+  };
+}
+function openDuplicateChooser(candidates, onLink){
+  openModal(`
+    <div class="modal-head"><div class="modal-title">Link to which transaction?</div><span class="x-close" data-action="closeModal">✕</span></div>
+    <div class="muted" style="font-size:12.5px;margin-bottom:10px;">A few transactions match closely enough — pick the one this is really the same as.</div>
+    <div class="tag-picker-list" style="max-height:280px;">
+      ${candidates.map((c,i)=>`
+        <div class="tag-tree-row lvl3" data-action="chooseDuplicateLink" data-idx="${i}" style="justify-content:space-between;cursor:pointer;">
+          <div>
+            <div>${escapeHtml(txDisplayDescription(c))}</div>
+            <div class="faint" style="font-size:11px;">${fmtDate(c.date)}</div>
+          </div>
+          <div class="amt debit">−${fmtMoney(c.debit||c.credit)}</div>
+        </div>`).join('')}
+    </div>
+    <div class="modal-actions"><button class="btn ghost" data-action="closeModal">Cancel</button></div>
+  `);
+  window.__dupLinkCandidates = candidates;
+  window.__dupLinkCallback = onLink;
+}
+
 /* ---------------- global click delegation ---------------- */
 document.addEventListener('click', (e)=>{
   const t = e.target.closest('[data-action]');
@@ -623,6 +762,13 @@ document.addEventListener('click', (e)=>{
 });
 
 var ACTIONS = {}; // populated by later parts
+ACTIONS.chooseDuplicateLink = (t)=>{
+  const idx = Number(t.dataset.idx);
+  const c = (window.__dupLinkCandidates||[])[idx];
+  const cb = window.__dupLinkCallback;
+  closeModal();
+  if(c && cb) cb(c);
+};
 
 function afterRender(){
   Object.keys(AFTER_RENDER_HOOKS).forEach(k=>{
@@ -1514,13 +1660,16 @@ ACTIONS.openTransfer = (t)=> openTransferModal(t.dataset.id);
 /* =========================================================
    Part 6: manual transactions + tagging
    ========================================================= */
-function findPossibleDuplicate(a, date, amount, isDebit, excludeId){
-  return liveTx(a).find(t=>{
+function findPossibleDuplicates(a, date, amount, isDebit, excludeId){
+  return liveTx(a).filter(t=>{
     if(excludeId && t.id===excludeId) return false;
     if(daysBetween(t.date, date) > 2) return false;
     const amt = isDebit ? t.debit : t.credit;
     return Math.abs((amt||0) - amount) < 0.005 && (isDebit ? t.debit>0 : t.credit>0);
   });
+}
+function findPossibleDuplicate(a, date, amount, isDebit, excludeId){
+  return findPossibleDuplicates(a, date, amount, isDebit, excludeId)[0];
 }
 
 function openNewTxModal(accId){
@@ -1567,23 +1716,50 @@ function openNewTxModal(accId){
     const date = f.get('date');
     const desc = f.get('description').trim();
     const notes = f.get('notes').trim();
+    const code = f.get('code').trim()||'Manual';
+    const envelopeId = f.get('envelopeId')||null;
     const doAdd = ()=>{
       const auto = autoTagForDescription(desc);
+      const isIncomeTx = dir==='credit' && isIncomeCode(code);
+      let tagGroupId = auto?auto.tagGroupId:null, placeId = auto?auto.placeId:null;
+      if(!tagGroupId && isIncomeTx){
+        const salary = findOrCreateSalaryPlace();
+        tagGroupId = salary.group.id; placeId = salary.place.id;
+      }
       const tx = {
-        id: uid('tx'), date, code: f.get('code').trim()||'Manual',
+        id: uid('tx'), date, code,
         uniqueId:null, description: desc, altDescription:'', descriptionOverride:null, notes: notes||null,
         debit: dir==='debit'?amount:0, credit: dir==='credit'?amount:0,
-        balance:null, tagGroupId: auto?auto.tagGroupId:null, placeId: auto?auto.placeId:null, purposeId: null,
-        envelopeId: f.get('envelopeId')||null, source:'manual', matched:false,
-        isIncome: dir==='credit' && isIncomeCode(f.get('code').trim()||'Manual'), _seq: Date.now(),
+        balance:null, tagGroupId, placeId, purposeId: null,
+        envelopeId, source:'manual', matched:false,
+        isIncome: isIncomeTx, _seq: Date.now(),
       };
       a.transactions.push(tx);
+      linkTxToLiabilityIfTagged(a, tx);
       scheduleSave(); closeModal(); render();
       toast('Transaction added','success');
     };
-    const dup = findPossibleDuplicate(a, date, amount, dir==='debit');
-    if(dup){
-      confirmDialog('Possible duplicate', `There is already a transaction of ${fmtMoney(amount)} around ${fmtDate(date)} (${escapeHtml(txDisplayDescription(dup))}). Add this one anyway?`, doAdd, 'Add anyway');
+    // instead of creating a genuine duplicate, this lets you fold the notes/
+    // envelope/tag you just entered into an existing matching transaction —
+    // e.g. one that already came in on import — rather than adding a second
+    // record of the same real-world expense.
+    const doLinkToExisting = (candidate)=>{
+      if(desc && !candidate.descriptionOverride && !(candidate.description||'').trim()) candidate.descriptionOverride = desc;
+      if(notes) candidate.notes = candidate.notes ? (candidate.notes+'\n'+notes) : notes;
+      if(envelopeId && !candidate.envelopeId) candidate.envelopeId = envelopeId;
+      if(!candidate.tagGroupId){
+        const auto = autoTagForDescription(desc || candidate.description || candidate.altDescription);
+        if(auto){ candidate.tagGroupId = auto.tagGroupId; candidate.placeId = auto.placeId; }
+      }
+      linkTxToLiabilityIfTagged(a, candidate);
+      scheduleSave(); closeModal(); render();
+      toast('Linked to the existing transaction','success');
+    };
+    const dups = findPossibleDuplicates(a, date, amount, dir==='debit');
+    if(dups.length){
+      duplicateConfirmDialog('Possible duplicate',
+        `There is already a transaction of ${fmtMoney(amount)} around ${fmtDate(date)} (${escapeHtml(txDisplayDescription(dups[0]))}). Add this one anyway, or link it to the existing transaction instead?`,
+        dups, doAdd, 'Add anyway', doLinkToExisting);
     } else doAdd();
   };
 }
@@ -1825,6 +2001,9 @@ ACTIONS.applyTagSelection = ()=>{
     const desc = (tx.description || tx.altDescription || '').trim();
     if(desc){ place.matches.push(desc.toUpperCase()); learnedKeyword = true; }
   }
+  // dropping whatever liability payment the OLD tag may have created first,
+  // so re-tagging (or clearing) never leaves a stale payment behind
+  unlinkTxFromLiabilityIfPlaceTagged(tx);
   // apply the manual choice to THIS transaction first, so the retroactive
   // sweep below (which skips already-tagged transactions) doesn't double-count it
   if(pendingPlaceId || pendingPurposeId){
@@ -1833,11 +2012,14 @@ ACTIONS.applyTagSelection = ()=>{
     tx.tagGroupId = null; tx.placeId = null; tx.purposeId = null;
   }
   const extraCount = learnedKeyword ? applyPlaceToMatchingTransactions(expandedGroup, pendingPlaceId, pendingPurposeId) : 0;
+  const liabLinked = linkTxToLiabilityIfTagged(a, tx);
   scheduleSave(); closeModal(); render();
-  if(extraCount > 0) toast(`Also tagged ${extraCount} other matching transaction${extraCount>1?'s':''}`, 'success');
+  if(liabLinked) toast('Tagged — and logged as a payment against that liability', 'success');
+  else if(extraCount > 0) toast(`Also tagged ${extraCount} other matching transaction${extraCount>1?'s':''}`, 'success');
 };
 ACTIONS.clearTag = (t)=>{
   const a=getAccount(t.dataset.id); const tx=a.transactions.find(x=>x.id===t.dataset.tx);
+  unlinkTxFromLiabilityIfPlaceTagged(tx);
   tx.tagGroupId=null; tx.placeId=null; tx.purposeId=null;
   scheduleSave(); closeModal(); render();
 };
@@ -1949,17 +2131,30 @@ function commitImport(accId, rows){
     if(!manualMatch.tagGroupId){
       const auto = autoTagForDescription(row.description);
       if(auto){ manualMatch.tagGroupId = auto.tagGroupId; manualMatch.placeId = auto.placeId; }
+      else if(manualMatch.isIncome && manualMatch.credit>0){
+        const salary = findOrCreateSalaryPlace();
+        manualMatch.tagGroupId = salary.group.id; manualMatch.placeId = salary.place.id;
+      }
     }
+    linkTxToLiabilityIfTagged(a, manualMatch);
   }
   for(const row of toAdd){
     const auto = autoTagForDescription(row.description);
-    a.transactions.push({
+    const isIncomeTx = isIncomeCode(row.code);
+    let tagGroupId = auto?auto.tagGroupId:null, placeId = auto?auto.placeId:null;
+    if(!tagGroupId && isIncomeTx && row.credit>0){
+      const salary = findOrCreateSalaryPlace();
+      tagGroupId = salary.group.id; placeId = salary.place.id;
+    }
+    const tx = {
       id: uid('tx'), date: row.date, code: row.code, uniqueId: row.uniqueId||null,
       description: row.description, altDescription: row.altDescription, descriptionOverride:null,
       debit: row.debit, credit: row.credit, balance: row.balance,
-      tagGroupId: auto?auto.tagGroupId:null, placeId: auto?auto.placeId:null, purposeId: null,
-      envelopeId:null, source:'import', matched:true, isIncome: isIncomeCode(row.code), _seq: Date.now()+Math.random(),
-    });
+      tagGroupId, placeId, purposeId: null,
+      envelopeId:null, source:'import', matched:true, isIncome: isIncomeTx, _seq: Date.now()+Math.random(),
+    };
+    a.transactions.push(tx);
+    linkTxToLiabilityIfTagged(a, tx);
   }
   const autoLinked = linkLiabilityPaymentsByAccountNumber();
   scheduleSave();
@@ -2232,10 +2427,24 @@ function openLogPaymentModal(liabId){
       scheduleSave(); closeModal(); render();
       toast(`Payment logged — ${fmtMoney(amount)} debited from ${acc.name}`, 'success');
     };
+    // instead of logging a brand-new debit, attach the payment record to a
+    // transaction that's already there — e.g. one the bank already deducted
+    // and you later imported — so nothing gets double-counted.
+    const doLinkToExisting = (candidate)=>{
+      l.payments = l.payments || [];
+      l.payments.push({ id: uid('pay'), date: candidate.date, amount: candidate.debit, accountId, txId: candidate.id });
+      l.totalPaid += candidate.debit;
+      if(!l.trackingMode && l.totalPaid > l.principal) l.interestPaid = l.totalPaid - l.principal;
+      scheduleSave(); closeModal(); render();
+      toast(`Linked — ${fmtMoney(candidate.debit)} on ${fmtDate(candidate.date)}`, 'success');
+    };
 
-    const dup = findPossibleDuplicate(acc, date, amount, true);
-    if(dup){
-      confirmDialog('Possible duplicate', `There's already a debit of ${fmtMoney(amount)} around ${fmtDate(date)} in ${escapeHtml(acc.name)} (${escapeHtml(txDisplayDescription(dup))}). Log this payment anyway?`, doLog, 'Log anyway');
+    const allDups = findPossibleDuplicates(acc, date, amount, true);
+    if(allDups.length){
+      const linkable = allDups.filter(t => !liabilityLinkedTxIds().has(t.id));
+      duplicateConfirmDialog('Possible duplicate',
+        `There's already a debit of ${fmtMoney(amount)} around ${fmtDate(date)} in ${escapeHtml(acc.name)} (${escapeHtml(txDisplayDescription(allDups[0]))}). Log this as a new payment, or link it to the existing transaction instead?`,
+        linkable, doLog, 'Log anyway', doLinkToExisting);
     } else doLog();
   };
 }
@@ -2768,6 +2977,10 @@ function tagSettingsBlockHtml(g){
               <input type="text" class="tag-place-name" data-group="${g.id}" data-place="${p.id}" value="${escapeHtml(p.name)}" style="width:130px;flex:none;">
               <input type="text" class="tag-place-matches" data-group="${g.id}" data-place="${p.id}" value="${escapeHtml((p.matches||[]).join(', '))}" placeholder="match keywords, comma-separated" style="flex:1;">
               ${(p.matches||[]).length ? `<button type="button" class="btn sm ghost" data-action="applyPlaceRetroactively" data-group="${g.id}" data-place="${p.id}" title="Tag any existing transactions that already match">Apply</button>` : ''}
+              ${state.liabilities.length ? `<select class="tag-place-liability" data-group="${g.id}" data-place="${p.id}" style="width:130px;flex:none;" title="Tagging a transaction with this place also logs it as a payment against the liability picked here">
+                <option value="">No liability link</option>
+                ${state.liabilities.map(l=>`<option value="${l.id}" ${p.linkedLiabilityId===l.id?'selected':''}>${escapeHtml(l.name)}</option>`).join('')}
+              </select>` : ''}
               <span class="x-close" data-action="deleteTagPlace" data-group="${g.id}" data-place="${p.id}">✕</span>
             </div>`).join('') || '<div class="faint" style="font-size:11.5px;margin-bottom:6px;">No places yet.</div>'}
           <div class="row" style="margin-top:6px;">
@@ -2899,7 +3112,22 @@ AFTER_RENDER_HOOKS.settings = function(){
   }));
   document.querySelectorAll('.tag-place-matches').forEach(inp=>inp.addEventListener('change',()=>{
     const g = state.tagGroups.find(x=>x.id===inp.dataset.group); const p = g.places.find(x=>x.id===inp.dataset.place);
-    p.matches = inp.value.split(',').map(s=>s.trim().toUpperCase()).filter(Boolean); scheduleSave();
+    p.matches = inp.value.split(',').map(s=>s.trim().toUpperCase()).filter(Boolean);
+    // saving new match keywords sweeps and tags matching transactions right
+    // away — no separate "Apply" click needed (that button still works too,
+    // for re-running the sweep later without changing the keywords)
+    const count = applyPlaceToMatchingTransactions(g.id, p.id, null);
+    scheduleSave();
+    if(count>0) toast(`Tagged ${count} matching transaction${count>1?'s':''} automatically`, 'success');
+  }));
+  document.querySelectorAll('.tag-place-liability').forEach(sel=>sel.addEventListener('change',()=>{
+    const g = state.tagGroups.find(x=>x.id===sel.dataset.group); const p = g.places.find(x=>x.id===sel.dataset.place);
+    p.linkedLiabilityId = sel.value || null;
+    const linked = p.linkedLiabilityId ? linkExistingTaggedTxToLiability(g.id, p.id) : 0;
+    scheduleSave();
+    toast(p.linkedLiabilityId
+      ? (linked>0 ? `Linked — logged ${linked} already-tagged transaction${linked>1?'s':''} as payments` : `"${p.name}" will log payments to this liability automatically from now on`)
+      : 'Liability link removed', 'success');
   }));
   document.querySelectorAll('.tag-purpose-name').forEach(inp=>inp.addEventListener('change',()=>{
     const g = state.tagGroups.find(x=>x.id===inp.dataset.group); const p = g.purposes.find(x=>x.id===inp.dataset.purpose);
@@ -2956,7 +3184,9 @@ ACTIONS.deleteTagPlace = (t)=>{
   const g = state.tagGroups.find(x=>x.id===t.dataset.group);
   confirmDialog('Delete this place?','Any transactions tagged with it will lose that tag (their purpose, if set separately, stays).',()=>{
     g.places = g.places.filter(p=>p.id!==t.dataset.place);
-    state.accounts.forEach(a=>a.transactions.forEach(tx=>{ if(tx.placeId===t.dataset.place) tx.placeId=null; }));
+    state.accounts.forEach(a=>a.transactions.forEach(tx=>{
+      if(tx.placeId===t.dataset.place){ unlinkTxFromLiabilityIfPlaceTagged(tx); tx.placeId=null; }
+    }));
     scheduleSave(); render();
   }, 'Delete', true);
 };
