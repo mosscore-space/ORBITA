@@ -3388,15 +3388,20 @@ ACTIONS.dismissTransferCandidate = (t)=>{
 var dataPlacesMonth = currentMonthKey();
 var dataPlacesYear = new Date().getFullYear();
 
-function dataPlacesBarlistHtml(places, emptyMsg){
+function dataPlacesListHtml(places, emptyMsg){
   if(!places.length) return `<div class="faint" style="font-size:12.5px;">${emptyMsg}</div>`;
-  const max = Math.max(1, ...places.map(p=>p[1]));
-  return `<div class="barlist">${places.map(([label,val])=>`
-    <div class="barlist-row">
-      <div class="lbl" title="${escapeHtml(label)}">${escapeHtml(label)}</div>
-      <div class="barlist-track"><div class="barlist-fill" style="width:${(val/max*100).toFixed(1)}%"></div></div>
-      <div class="barlist-val">${fmtMoney(val)}</div>
-    </div>`).join('')}</div>`;
+  // Plain two-column list — no bar graphic. inline-grid sizes each column to
+  // its own content (like a table) instead of stretching the row edge to
+  // edge, so the amount sits a short, consistent space after the name
+  // rather than pinned way off at the far side of the window.
+  return `
+    <div class="data-places-list" style="display:inline-grid;grid-template-columns:auto auto;row-gap:8px;column-gap:28px;">
+      ${places.map(([label,val])=>`
+        <div class="data-place-name" style="font-size:12.5px;color:var(--text-dim);max-width:360px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${escapeHtml(label)}">${escapeHtml(label)}</div>
+        <div class="data-place-amt" style="font-family:var(--font-mono);font-size:12.5px;color:var(--text);text-align:right;">${fmtMoney(val)}</div>
+      `).join('')}
+    </div>
+  `;
 }
 
 function dataPlacesMonthBodyHtml(){
@@ -3408,7 +3413,7 @@ function dataPlacesMonthBodyHtml(){
       <div class="badge grad" style="min-width:110px;justify-content:center;margin:0 6px;">${monthLabel(mk)}</div>
       <button class="btn icon ghost" data-action="dataPlacesNextMonth" title="Next month" ${mk>=maxDashboardMonth()?'disabled':''}>›</button>
     </div>
-    ${dataPlacesBarlistHtml(places, `No spending in ${monthLabel(mk)}.`)}
+    ${dataPlacesListHtml(places, `No spending in ${monthLabel(mk)}.`)}
   `;
 }
 function dataPlacesYearBodyHtml(){
@@ -3424,7 +3429,7 @@ function dataPlacesYearBodyHtml(){
       <div class="badge grad" style="min-width:80px;justify-content:center;margin:0 6px;">${year}</div>
       <button class="btn icon ghost" data-action="dataPlacesNextYear" title="Next year" ${canGoNewer?'':'disabled'}>›</button>
     </div>
-    ${dataPlacesBarlistHtml(places, `No spending in ${year}.`)}
+    ${dataPlacesListHtml(places, `No spending in ${year}.`)}
   `;
 }
 
