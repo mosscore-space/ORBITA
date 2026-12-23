@@ -429,7 +429,7 @@ function linkLiabilityPaymentsByAccountNumber(){
     if(!needle && !codeNeedle) continue;
     for(const acc of state.accounts){
       for(const tx of liveTx(acc)){
-        if(!tx.debit || linkedElsewhere.has(tx.id)) continue;
+        if(!tx.debit || linkedElsewhere.has(tx.id) || tx.liabilityLinkDismissed) continue;
         const desc = (tx.description || tx.altDescription || '').toUpperCase();
         const code = (tx.code || '').trim().toUpperCase();
         const matchesAccountNumber = needle && desc.includes(needle);
@@ -2312,6 +2312,7 @@ function renderTrackingLiabilityDetail(l){
                 <td class="amt debit">−${fmtMoney(p.amount)}</td>
                 <td class="faint" style="font-size:12px;">${escapeHtml(pAcc?accountLabel(pAcc):'—')}</td>
                 <td>${reconciled?'<span class="badge green">reconciled</span>':'<span class="badge amber">awaiting statement</span>'}</td>
+                <td><span class="x-close" data-action="removeLiabilityPayment" data-liab="${l.id}" data-pay="${p.id}" title="Remove this payment from this liability — the transaction itself is untouched">✕</span></td>
               </tr>`;
             }).join('')}</tbody>
           </table></div>
@@ -2346,6 +2347,7 @@ function renderLiabilityDetail(id){
           ${!l.closed?`<button class="btn ghost sm" data-action="openAddLoan" data-id="${l.id}">+ Add loan amount</button>`:''}
           ${!l.closed?`<button class="btn ghost sm" data-action="editLiability" data-id="${l.id}">Edit</button>`:''}
           ${!l.closed?`<button class="btn ghost sm" data-action="closeLiabilityConfirm" data-id="${l.id}">Close out</button>`:''}
+          ${l.closed?`<button class="btn ghost sm" data-action="reopenLiability" data-id="${l.id}">Reopen</button>`:''}
         </div>
       </div>
       <div style="display:flex;gap:32px;flex-wrap:wrap;margin-top:18px;">
@@ -2364,7 +2366,7 @@ function renderLiabilityDetail(id){
     <div class="card">
       <div class="section-title" style="margin-bottom:12px;">Payment history</div>
       ${payments.length ? `<div class="table-wrap"><table>
-        <thead><tr><th>Date</th><th>Amount</th><th>Account</th><th>Statement status</th></tr></thead>
+        <thead><tr><th>Date</th><th>Amount</th><th>Account</th><th>Statement status</th><th></th></tr></thead>
         <tbody>${payments.map(p=>{
           const pAcc = getAccount(p.accountId);
           const ptx = pAcc ? pAcc.transactions.find(t=>t.id===p.txId) : null;
@@ -2375,6 +2377,7 @@ function renderLiabilityDetail(id){
             <td class="amt debit">−${fmtMoney(p.amount)}</td>
             <td>${escapeHtml(pAcc?accountLabel(pAcc):'—')}</td>
             <td>${reconciled?'<span class="badge green">reconciled</span>':'<span class="badge amber">awaiting statement</span>'}</td>
+            <td><span class="x-close" data-action="removeLiabilityPayment" data-liab="${l.id}" data-pay="${p.id}" title="Remove this payment from this liability — the transaction itself is untouched">✕</span></td>
           </tr>`;
         }).join('')}</tbody>
       </table></div>` : `<div class="empty"><div class="t">No payments logged yet</div></div>`}
@@ -2455,6 +2458,39 @@ function closeLiability(id){
   l.interestPaid = Math.max(0, l.totalPaid - l.principal);
   scheduleSave(); render();
   toast('Liability closed out — nicely done','success');
+}
+function reopenLiability(id){
+  const l = state.liabilities.find(x=>x.id===id);
+  if(!l) return;
+  l.closed = false;
+  l.interestPaid = Math.max(0, l.totalPaid - l.principal);
+  scheduleSave(); render();
+  toast('Liability reopened','success');
+}
+// Removes a payment that shouldn't have counted against this liability —
+// e.g. a transaction that only coincidentally matched (same person, same
+// account number) but wasn't actually a payment toward it. This only
+// detaches the PAYMENT RECORD: the real transaction it pointed at is never
+// touched or deleted. The transaction is also marked so the account-number/
+// matchCode sweep won't just reattach it on the next import — a manual
+// re-link (tagging it, or "Link to existing" on a future duplicate warning)
+// still works, since that's a deliberate choice, not a guess.
+function removeLiabilityPayment(liabId, payId){
+  const l = state.liabilities.find(x=>x.id===liabId);
+  if(!l) return;
+  const idx = (l.payments||[]).findIndex(p=>p.id===payId);
+  if(idx<0) return;
+  const p = l.payments[idx];
+  l.payments.splice(idx,1);
+  l.totalPaid = Math.max(0, (l.totalPaid||0) - p.amount);
+  if(!l.trackingMode) l.interestPaid = Math.max(0, l.totalPaid - l.principal);
+  if(p.txId){
+    const pAcc = getAccount(p.accountId);
+    const tx = pAcc && pAcc.transactions.find(t=>t.id===p.txId);
+    if(tx) tx.liabilityLinkDismissed = true;
+  }
+  scheduleSave(); render();
+  toast('Payment removed from this liability — the transaction itself is untouched', 'success');
 }
 
 // Borrowing more from the same person/lender later doesn't replace the
@@ -2558,6 +2594,11 @@ ACTIONS.editLiability = (t)=> openEditLiabilityModal(t.dataset.id);
 ACTIONS.closeLiabilityConfirm = (t)=>{
   const id = t.dataset.id;
   confirmDialog('Close this liability?','If you have paid more than the original amount, the difference will be recorded as interest paid.',()=>closeLiability(id),'Close out');
+};
+ACTIONS.reopenLiability = (t)=> reopenLiability(t.dataset.id);
+ACTIONS.removeLiabilityPayment = (t)=>{
+  const liabId = t.dataset.liab, payId = t.dataset.pay;
+  confirmDialog('Remove this payment?','This only takes it out of this liability\'s history — the transaction itself stays exactly as it is, and Remaining goes back up.', ()=>removeLiabilityPayment(liabId, payId), 'Remove', true);
 };
 /* =========================================================
    Part 9: Yearly Flow (Sankey)
