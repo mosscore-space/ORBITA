@@ -806,10 +806,7 @@ function monthDelta(mk, delta){
 function renderDashboard(){
   const mk = dashboardMonth;
   let salary=0, spent=0;
-  const placeMap = {}, purposeMap = {};
-  const monthly = {}; // last 6 months spend
-
-  for(let i=5;i>=0;i--) monthly[monthDelta(currentMonthKey(),-i)] = 0;
+  const placeMap = {};
 
   for(const acc of state.accounts){
     for(const tx of liveTx(acc)){
@@ -817,21 +814,14 @@ function renderDashboard(){
       // income and spending both bucket the same way — a transaction dated
       // on/after the financial-month start day belongs to next month.
       const tmk = attributedMonthKey(tx.date);
+      if(tmk!==mk) continue;
       const excluded = isExcludedFromSpending(tx);
-      if(tmk===mk){
-        if(tx.credit && tx.isIncome) salary += convertToMVR(tx.credit, acc.currency) || 0;
-        if(tx.debit && !excluded){
-          const mvr = convertToMVR(tx.debit, acc.currency) || 0;
-          spent += mvr;
-          const place = txDisplayDescription(tx);
-          placeMap[place] = (placeMap[place]||0) + mvr;
-          const lk = tagLookup(tx.tagGroupId, tx.placeId, tx.purposeId);
-          const purpose = lk && lk.purpose ? lk.purpose.name : 'Untagged';
-          purposeMap[purpose] = (purposeMap[purpose]||0) + mvr;
-        }
-      }
-      if(monthly.hasOwnProperty(tmk) && tx.debit && !excluded){
-        monthly[tmk] += convertToMVR(tx.debit, acc.currency) || 0;
+      if(tx.credit && tx.isIncome) salary += convertToMVR(tx.credit, acc.currency) || 0;
+      if(tx.debit && !excluded){
+        const mvr = convertToMVR(tx.debit, acc.currency) || 0;
+        spent += mvr;
+        const place = txDisplayDescription(tx);
+        placeMap[place] = (placeMap[place]||0) + mvr;
       }
     }
   }
@@ -846,10 +836,8 @@ function renderDashboard(){
   const eurAccounts = state.accounts.filter(a=>!a.closed && a.currency==='EUR');
   const salaryAcc = state.accounts.find(a=>a.isSalary && !a.closed);
 
-  const topPlaces = Object.entries(placeMap).sort((a,b)=>b[1]-a[1]).slice(0,6);
-  const topPurposes = Object.entries(purposeMap).sort((a,b)=>b[1]-a[1]).slice(0,6);
+  const topPlaces = Object.entries(placeMap).sort((a,b)=>b[1]-a[1]);
   const maxPlace = Math.max(1, ...topPlaces.map(p=>p[1]));
-  const maxPurpose = Math.max(1, ...topPurposes.map(p=>p[1]));
 
   const unmatched = collectUnmatched();
   const transferCandidateCount = detectTransferCandidates().length;
@@ -933,35 +921,17 @@ function renderDashboard(){
       </div>
     </div>
 
-    <div class="grid grid-2" style="align-items:stretch;">
-      <div class="card">
-        <div class="section-title sm">Top places</div>
-        ${topPlaces.length ? `<div class="barlist">${topPlaces.map(([label,val])=>`
-          <div class="barlist-row">
-            <div class="lbl" title="${escapeHtml(label)}">${escapeHtml(label)}</div>
-            <div class="barlist-track"><div class="barlist-fill" style="width:${(val/maxPlace*100).toFixed(1)}%"></div></div>
-            <div class="barlist-val">${fmtMoney(val)}</div>
-          </div>`).join('')}</div>` : `<div class="faint" style="font-size:12.5px;">No spending yet this month.</div>`}
-      </div>
-
-      <div class="card">
-        <div class="section-title sm">Top purposes</div>
-        ${topPurposes.length ? `<div class="barlist">${topPurposes.map(([label,val])=>`
-          <div class="barlist-row">
-            <div class="lbl" title="${escapeHtml(label)}">${escapeHtml(label)}</div>
-            <div class="barlist-track"><div class="barlist-fill" style="width:${(val/maxPurpose*100).toFixed(1)}%"></div></div>
-            <div class="barlist-val">${fmtMoney(val)}</div>
-          </div>`).join('')}</div>` : `<div class="faint" style="font-size:12.5px;">No tagged spending yet.</div>`}
-      </div>
-    </div>
-
-    <div class="card" style="margin-top:16px;">
-      <div class="section-title sm">Spending, last 6 months</div>
-      <div style="height:220px;"><canvas id="monthlyChart"></canvas></div>
+    <div class="card">
+      <div class="section-title sm">Places</div>
+      ${topPlaces.length ? `<div class="barlist">${topPlaces.map(([label,val])=>`
+        <div class="barlist-row">
+          <div class="lbl" title="${escapeHtml(label)}">${escapeHtml(label)}</div>
+          <div class="barlist-track"><div class="barlist-fill" style="width:${(val/maxPlace*100).toFixed(1)}%"></div></div>
+          <div class="barlist-val">${fmtMoney(val)}</div>
+        </div>`).join('')}</div>` : `<div class="faint" style="font-size:12.5px;">No spending yet this month.</div>`}
     </div>
   `;
 
-  window.__dashMonthlyData = monthly;
   return renderPage('Dashboard', 'A quick look at where things stand.', '', body);
 }
 
@@ -973,27 +943,6 @@ function orbitRingSvg(pct, color){
     <circle cx="${cx}" cy="${cy}" r="${r}" fill="none" stroke="${color||'#000080'}" stroke-width="16"
       transform="rotate(-90 ${cx} ${cy})" stroke-dasharray="${dash} ${circ-dash}"/>
   </svg>`;
-}
-
-var monthlyChartInstance = null;
-function drawMonthlyChart(){
-  const canvas = document.getElementById('monthlyChart');
-  if(!canvas || !window.__dashMonthlyData) return;
-  const data = window.__dashMonthlyData;
-  const labels = Object.keys(data).map(monthLabel);
-  const values = Object.values(data).map(v=>Math.round(v*100)/100);
-  if(monthlyChartInstance) monthlyChartInstance.destroy();
-  monthlyChartInstance = new Chart(canvas.getContext('2d'), {
-    type:'bar',
-    data:{ labels, datasets:[{ data:values, backgroundColor:'#000080', borderColor:'#000000', borderWidth:1, borderRadius:0, maxBarThickness:34 }] },
-    options:{
-      plugins:{ legend:{display:false}, tooltip:{callbacks:{label:(c)=>' '+fmtMoney(c.parsed.y)+' MVR'}} },
-      scales:{
-        x:{ grid:{display:false}, ticks:{ color:'#000000', font:{family:'Tahoma',size:11} } },
-        y:{ grid:{color:'#a8a8a8'}, ticks:{ color:'#000000', font:{family:'Consolas',size:10} } }
-      }
-    }
-  });
 }
 
 function showUnmatchedModal(){
@@ -1011,7 +960,6 @@ function showUnmatchedModal(){
   `, {wide:true});
 }
 
-AFTER_RENDER_HOOKS.dashboard = drawMonthlyChart;
 ACTIONS.dashPrevMonth = ()=>{ dashboardMonth = monthDelta(dashboardMonth,-1); render(); };
 ACTIONS.dashNextMonth = ()=>{ if(dashboardMonth<maxDashboardMonth()){ dashboardMonth = monthDelta(dashboardMonth,1); render(); } };
 // You can always peek one month ahead of the real calendar month — salary paid
