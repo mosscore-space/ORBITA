@@ -632,6 +632,7 @@ const ICONS = {
   accounts:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="2.5" y="6" width="19" height="13" rx="2.5"/><path d="M2.5 10h19"/><path d="M6 14.5h4"/></svg>',
   liabilities:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 2v20"/><path d="M17 5H9.5a3.5 3.5 0 0 0 0 7h5a3.5 3.5 0 0 1 0 7H6"/></svg>',
   flow:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M3 6h6l3 12h9"/><path d="M3 12h6"/><path d="M3 18h4"/></svg>',
+  data:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4 20V10"/><path d="M10 20V4"/><path d="M16 20v-7"/><path d="M21 20H3"/></svg>',
   settings:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="3.2"/><path d="M19.4 13.5a7.9 7.9 0 0 0 0-3l2-1.6-2-3.4-2.4 1a8 8 0 0 0-2.6-1.5L14 2h-4l-.4 2.5a8 8 0 0 0-2.6 1.5l-2.4-1-2 3.4 2 1.6a7.9 7.9 0 0 0 0 3l-2 1.6 2 3.4 2.4-1a8 8 0 0 0 2.6 1.5L10 22h4l.4-2.5a8 8 0 0 0 2.6-1.5l2.4 1 2-3.4z"/></svg>',
 };
 
@@ -640,6 +641,7 @@ const NAV_ITEMS = [
   { key:'accounts', label:'Accounts' },
   { key:'liabilities', label:'Liabilities' },
   { key:'flow', label:'Yearly Flow' },
+  { key:'data', label:'Data' },
   { key:'settings', label:'Settings' },
 ];
 
@@ -679,6 +681,7 @@ function render(){
   else if(route.view==='accounts') main.innerHTML = route.params.id ? renderAccountDetail(route.params.id) : renderAccountsList();
   else if(route.view==='liabilities') main.innerHTML = route.params.id ? renderLiabilityDetail(route.params.id) : renderLiabilitiesList();
   else if(route.view==='flow') main.innerHTML = renderFlow();
+  else if(route.view==='data') main.innerHTML = renderDataPage();
   else if(route.view==='settings') main.innerHTML = renderSettings();
   afterRender();
 }
@@ -803,10 +806,36 @@ function monthDelta(mk, delta){
   return d.getFullYear() + '-' + String(d.getMonth()+1).padStart(2,'0');
 }
 
+// Shared by the Dashboard's "Places" card and the Data page's by-month /
+// by-year breakdowns — same place-spending bucketing logic, just filtered
+// to a different window of transactions, so it only has to be right once.
+function placesSpendingMap(includeTx){
+  const placeMap = {};
+  for(const acc of state.accounts){
+    for(const tx of liveTx(acc)){
+      if(!includeTx(tx)) continue;
+      if(tx.debit && !isExcludedFromSpending(tx)){
+        const mvr = convertToMVR(tx.debit, acc.currency) || 0;
+        const place = txDisplayDescription(tx);
+        placeMap[place] = (placeMap[place]||0) + mvr;
+      }
+    }
+  }
+  return Object.entries(placeMap).sort((a,b)=>b[1]-a[1]);
+}
+function computePlacesForMonth(mk){
+  // Orbita's "month" is pay-period based (see attributedMonthKey), so this
+  // matches the Dashboard's own month bucketing: a transaction dated on/after
+  // the financial-month start day belongs to next month.
+  return placesSpendingMap(tx => attributedMonthKey(tx.date)===mk);
+}
+function computePlacesForYear(year){
+  return placesSpendingMap(tx => Number(attributedMonthKey(tx.date).slice(0,4))===year);
+}
+
 function renderDashboard(){
   const mk = dashboardMonth;
   let salary=0, spent=0;
-  const placeMap = {};
 
   for(const acc of state.accounts){
     for(const tx of liveTx(acc)){
@@ -815,14 +844,8 @@ function renderDashboard(){
       // on/after the financial-month start day belongs to next month.
       const tmk = attributedMonthKey(tx.date);
       if(tmk!==mk) continue;
-      const excluded = isExcludedFromSpending(tx);
       if(tx.credit && tx.isIncome) salary += convertToMVR(tx.credit, acc.currency) || 0;
-      if(tx.debit && !excluded){
-        const mvr = convertToMVR(tx.debit, acc.currency) || 0;
-        spent += mvr;
-        const place = txDisplayDescription(tx);
-        placeMap[place] = (placeMap[place]||0) + mvr;
-      }
+      if(tx.debit && !isExcludedFromSpending(tx)) spent += convertToMVR(tx.debit, acc.currency) || 0;
     }
   }
 
@@ -836,7 +859,7 @@ function renderDashboard(){
   const eurAccounts = state.accounts.filter(a=>!a.closed && a.currency==='EUR');
   const salaryAcc = state.accounts.find(a=>a.isSalary && !a.closed);
 
-  const topPlaces = Object.entries(placeMap).sort((a,b)=>b[1]-a[1]);
+  const topPlaces = computePlacesForMonth(mk);
   const maxPlace = Math.max(1, ...topPlaces.map(p=>p[1]));
 
   const unmatched = collectUnmatched();
@@ -3358,6 +3381,77 @@ ACTIONS.dismissTransferCandidate = (t)=>{
   if(txB) txB.transferDismissed = true;
   scheduleSave(); render();
 };
+/* =========================================================
+   Data page — "Places" broken down by month and by year, each
+   collapsed until you open it, same as the Settings page.
+   ========================================================= */
+var dataPlacesMonth = currentMonthKey();
+var dataPlacesYear = new Date().getFullYear();
+
+function dataPlacesBarlistHtml(places, emptyMsg){
+  if(!places.length) return `<div class="faint" style="font-size:12.5px;">${emptyMsg}</div>`;
+  const max = Math.max(1, ...places.map(p=>p[1]));
+  return `<div class="barlist">${places.map(([label,val])=>`
+    <div class="barlist-row">
+      <div class="lbl" title="${escapeHtml(label)}">${escapeHtml(label)}</div>
+      <div class="barlist-track"><div class="barlist-fill" style="width:${(val/max*100).toFixed(1)}%"></div></div>
+      <div class="barlist-val">${fmtMoney(val)}</div>
+    </div>`).join('')}</div>`;
+}
+
+function dataPlacesMonthBodyHtml(){
+  const mk = dataPlacesMonth;
+  const places = computePlacesForMonth(mk);
+  return `
+    <div style="display:flex;justify-content:flex-end;margin-bottom:12px;">
+      <button class="btn icon ghost" data-action="dataPlacesPrevMonth" title="Previous month">‹</button>
+      <div class="badge grad" style="min-width:110px;justify-content:center;margin:0 6px;">${monthLabel(mk)}</div>
+      <button class="btn icon ghost" data-action="dataPlacesNextMonth" title="Next month" ${mk>=maxDashboardMonth()?'disabled':''}>›</button>
+    </div>
+    ${dataPlacesBarlistHtml(places, `No spending in ${monthLabel(mk)}.`)}
+  `;
+}
+function dataPlacesYearBodyHtml(){
+  const year = dataPlacesYear;
+  const places = computePlacesForYear(year);
+  const years = yearsWithData(); // sorted newest-first
+  const idx = years.indexOf(year);
+  const canGoOlder = idx === -1 || idx < years.length-1;
+  const canGoNewer = idx > 0;
+  return `
+    <div style="display:flex;justify-content:flex-end;margin-bottom:12px;">
+      <button class="btn icon ghost" data-action="dataPlacesPrevYear" title="Previous year" ${canGoOlder?'':'disabled'}>‹</button>
+      <div class="badge grad" style="min-width:80px;justify-content:center;margin:0 6px;">${year}</div>
+      <button class="btn icon ghost" data-action="dataPlacesNextYear" title="Next year" ${canGoNewer?'':'disabled'}>›</button>
+    </div>
+    ${dataPlacesBarlistHtml(places, `No spending in ${year}.`)}
+  `;
+}
+
+function renderDataPage(){
+  const body = `
+    ${settingsSectionHtml('dataPlacesMonth', 'Places — by month', dataPlacesMonthBodyHtml())}
+    ${settingsSectionHtml('dataPlacesYear', 'Places — by year', dataPlacesYearBodyHtml())}
+  `;
+  return renderPage('Data', 'Dig into where your money actually went — nothing expanded until you open it.', '', body);
+}
+
+ACTIONS.dataPlacesPrevMonth = ()=>{ dataPlacesMonth = monthDelta(dataPlacesMonth,-1); render(); };
+ACTIONS.dataPlacesNextMonth = ()=>{ if(dataPlacesMonth<maxDashboardMonth()){ dataPlacesMonth = monthDelta(dataPlacesMonth,1); render(); } };
+ACTIONS.dataPlacesPrevYear = ()=>{
+  const years = yearsWithData(); // sorted newest-first, so "previous" (older) moves to a later index
+  const idx = years.indexOf(dataPlacesYear);
+  if(idx === -1){ if(years.length) dataPlacesYear = years[0]; }
+  else if(idx < years.length-1) dataPlacesYear = years[idx+1];
+  render();
+};
+ACTIONS.dataPlacesNextYear = ()=>{
+  const years = yearsWithData();
+  const idx = years.indexOf(dataPlacesYear);
+  if(idx > 0) dataPlacesYear = years[idx-1];
+  render();
+};
+
 /* =========================================================
    Part 11: Win98 window chrome
    ========================================================= */
