@@ -2921,12 +2921,47 @@ ACTIONS.drillFlowPurpose = (t)=>{
 /* =========================================================
    Part 10: Settings
    ========================================================= */
+// Settings page collapse state — purely a UI convenience, not saved with your
+// data (like tagModalState / flowZoom elsewhere). Everything starts
+// collapsed: the page used to dump every section open at once, which made it
+// hard to find anything. Each top-level section opens on its own ("sections"),
+// and — mirroring the Tag transaction modal's own Place/Purpose picker —
+// each tag group inside "Tags" opens independently too ("groups"), showing
+// just its Places/Purposes editor once you expand that one group.
+var settingsUiState = { sections:{}, groups:{} };
+function settingsSectionHtml(key, title, bodyHtml, headerExtra){
+  const open = !!settingsUiState.sections[key];
+  return `
+    <div class="card" style="margin-bottom:16px;">
+      <div class="section-head" data-action="toggleSettingsSection" data-section="${key}" style="cursor:pointer;">
+        <div class="section-title">${escapeHtml(title)}</div>
+        <div style="display:flex;align-items:center;gap:10px;">
+          ${headerExtra||''}
+          <span class="tag-tree-arrow">${open?'▾':'▸'}</span>
+        </div>
+      </div>
+      ${open ? `<div style="margin-top:14px;">${bodyHtml}</div>` : ''}
+    </div>
+  `;
+}
+ACTIONS.toggleSettingsSection = (t)=>{
+  const key = t.dataset.section;
+  settingsUiState.sections[key] = !settingsUiState.sections[key];
+  render();
+};
+ACTIONS.toggleTagGroupSettings = (t)=>{
+  const id = t.dataset.group;
+  settingsUiState.groups[id] = !settingsUiState.groups[id];
+  render();
+};
+
 function renderSettings(){
   const sinking = state.accounts.filter(a=>a.isSinking);
+  const dataIssues = diagnoseLiabilityLinks();
+  const transferCandidates = detectTransferCandidates();
   const body = `
     <div class="grid grid-2" style="align-items:start;">
-      <div class="card" style="margin-bottom:16px;">
-        <div class="section-title" style="margin-bottom:14px;">Budget & currency</div>
+      ${settingsSectionHtml('budget', 'Budget & currency', `
         <div class="field"><label>Monthly budget (MVR)</label>
           <input type="number" step="0.01" id="set-budget" value="${state.settings.monthlyBudget||''}" placeholder="0">
         </div>
@@ -2945,10 +2980,9 @@ function renderSettings(){
           <div class="hint">A transaction dated on/after this day — income or spending — counts toward next month. E.g. with 28, anything from Aug 28 onward is treated as September's.</div>
         </div>
         <button class="btn primary sm" id="save-settings-btn">Save</button>
-      </div>
+      `)}
 
-      <div class="card" style="margin-bottom:16px;">
-        <div class="section-title" style="margin-bottom:14px;">Account types</div>
+      ${settingsSectionHtml('accountTypes', 'Account types', `
         <div class="settings-list" id="acct-types-list">
           ${state.settings.accountTypes.map(t=>`
             <div class="settings-item">
@@ -2960,56 +2994,54 @@ function renderSettings(){
           <input type="text" id="new-type-input" placeholder="New type name">
           <button class="btn sm" data-action="addAccountType">Add</button>
         </div>
-      </div>
+      `)}
     </div>
 
-    <div class="card" style="margin-bottom:16px;">
-      <div class="section-head"><div class="section-title">Tags</div></div>
+    ${settingsSectionHtml('tags', 'Tags', `
       ${state.tagGroups.map(tagSettingsBlockHtml).join('')}
       <div class="row" style="margin-top:6px;">
         <input type="text" id="new-tag-group-input" placeholder="New tag group, e.g. Groceries">
         <button class="btn sm" data-action="addTagGroupSettings">Add group</button>
       </div>
-    </div>
+    `, `<span class="faint" style="font-size:11.5px;">${state.tagGroups.length} group${state.tagGroups.length!==1?'s':''}</span>`)}
 
-    ${githubSettingsCardHtml()}
-    ${dataCheckCardHtml()}
-    ${transferCandidatesCardHtml()}
+    ${settingsSectionHtml('cloudSync', 'Cloud sync — private GitHub repo', githubSettingsBodyHtml(), githubStatusBadgeHtml())}
+    ${settingsSectionHtml('dataCheck', 'Data check', dataCheckBodyHtml(dataIssues), dataIssues.length ? `<span class="badge amber">${dataIssues.length}</span>` : `<span class="badge green">✓</span>`)}
+    ${settingsSectionHtml('transfers', 'Possible internal transfers', transferCandidatesBodyHtml(transferCandidates), transferCandidates.length ? `<span class="badge amber">${transferCandidates.length}</span>` : '')}
 
-    <div class="card" style="margin-bottom:16px;">
-      <div class="section-head">
-        <div class="section-title">Sinking funds</div>
-        <button class="btn ghost sm" data-action="newAccountSinking">+ New sinking fund</button>
-      </div>
+    ${settingsSectionHtml('sinking', 'Sinking funds', `
       ${sinking.length ? sinking.map(a=>`
         <div class="settings-item" style="margin-bottom:8px;">
           <div><div style="font-weight:600;">${escapeHtml(a.name)}</div><div class="faint" style="font-size:11.5px;">${a.currency} · ${fmtMoney(unassignedBalance(a))}</div></div>
           <button class="btn sm" data-action="openAccount" data-id="${a.id}">Open</button>
         </div>`).join('') : `<div class="faint" style="font-size:12.5px;">None yet — these are hidden from the main Accounts screen on purpose.</div>`}
-    </div>
+    `, `<button class="btn ghost sm" data-action="newAccountSinking">+ New sinking fund</button>`)}
 
-    <div class="card">
-      <div class="section-title" style="margin-bottom:12px;">Your data</div>
+    ${settingsSectionHtml('yourData', 'Your data', `
       <div style="display:flex;gap:10px;flex-wrap:wrap;">
         <button class="btn sm" data-action="exportData">⇩ Export backup (.json)</button>
         <label class="btn sm" style="cursor:pointer;">⇧ Import backup<input type="file" id="import-data-file" accept="application/json" style="display:none;"></label>
         <button class="btn danger sm" data-action="resetAllConfirm">Reset all data</button>
       </div>
       <div class="hint" style="margin-top:10px;">Everything is saved automatically as you go. Export a backup occasionally for safekeeping.</div>
-    </div>
+    `)}
   `;
   return renderPage('Settings','Account types, tags, exchange rates, and your data.', '', body);
 }
 
 function tagSettingsBlockHtml(g){
+  const open = !!settingsUiState.groups[g.id];
   return `
     <div class="tag-group-block">
       <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;">
+        <span class="tag-tree-arrow" data-action="toggleTagGroupSettings" data-group="${g.id}" style="cursor:pointer;flex:none;">${open?'▾':'▸'}</span>
         <input type="text" class="tag-group-name" data-group="${g.id}" value="${escapeHtml(g.name)}" style="font-weight:700;width:auto;flex:1;min-width:120px;">
         <label class="checkline"><input type="checkbox" class="tag-group-savings" data-group="${g.id}" ${g.savings?'checked':''}> Savings category</label>
         <label class="checkline"><input type="checkbox" class="tag-group-exclude" data-group="${g.id}" ${g.excludeFromSpending?'checked':''}> Exclude from spending</label>
+        <span class="faint" style="font-size:11px;">${(g.places||[]).length} place${(g.places||[]).length!==1?'s':''}</span>
         <span class="x-close" data-action="deleteTagGroup" data-group="${g.id}">✕ delete group</span>
       </div>
+      ${open ? `
       <div class="tag-picker-cols" style="margin-top:10px;">
         <div class="tag-picker-col">
           <div class="tag-picker-label">Places <span class="faint">— where you go, however many</span></div>
@@ -3042,11 +3074,17 @@ function tagSettingsBlockHtml(g){
           </div>
         </div>
       </div>
+      ` : ''}
     </div>
   `;
 }
 
-function githubSettingsCardHtml(){
+function githubStatusBadgeHtml(){
+  const cfg = loadGithubConfig() || {};
+  if(githubLastSync) return githubLastSync.ok ? `<span class="badge green">synced</span>` : `<span class="badge red">sync failed</span>`;
+  return cfg.token ? `<span class="badge amber">not synced yet</span>` : `<span class="faint" style="font-size:11px;">not connected</span>`;
+}
+function githubSettingsBodyHtml(){
   const cfg = loadGithubConfig() || {};
   let status;
   if(githubLastSync) status = githubLastSync.ok
@@ -3055,8 +3093,6 @@ function githubSettingsCardHtml(){
   else status = cfg.token ? 'Saved, not yet synced this session' : 'Not connected';
 
   return `
-    <div class="card" style="margin-bottom:16px;">
-      <div class="section-title" style="margin-bottom:6px;">Cloud sync — private GitHub repo</div>
       <div class="hint" style="margin-bottom:12px;line-height:1.5;">
         Optionally push your data to a private repo you own, so it isn't stuck on one device.
         The token below is saved only in <b>this browser's</b> local storage — it is never written into
@@ -3079,7 +3115,6 @@ function githubSettingsCardHtml(){
         <button class="btn primary sm" data-action="ghSyncNow">Sync now</button>
         ${cfg.token?`<button class="btn danger sm" data-action="ghDisconnect">Disconnect</button>`:''}
       </div>
-    </div>
   `;
 }
 
@@ -3191,7 +3226,10 @@ ACTIONS.deleteAccountType = (t)=>{
 ACTIONS.addTagGroupSettings = ()=>{
   const inp = document.getElementById('new-tag-group-input'); const v = inp.value.trim();
   if(!v) return;
-  state.tagGroups.push({ id: uid('tg'), name:v, savings:false, places:[], purposes:[] }); scheduleSave(); render();
+  const g = { id: uid('tg'), name:v, savings:false, places:[], purposes:[] };
+  state.tagGroups.push(g);
+  settingsUiState.groups[g.id] = true; // open it right away — you're about to add places to it
+  scheduleSave(); render();
 };
 ACTIONS.deleteTagGroup = (t)=>{
   const id = t.dataset.group;
@@ -3297,17 +3335,9 @@ ACTIONS.resetAllConfirm = ()=>{
   }, 'Reset everything', true);
 };
 
-function dataCheckCardHtml(){
-  const issues = diagnoseLiabilityLinks();
-  if(!issues.length) return `
-    <div class="card" style="margin-bottom:16px;">
-      <div class="section-title" style="margin-bottom:8px;">Data check</div>
-      <div class="hint" style="margin:0;">✓ Every logged liability payment correctly links to a real transaction. No repairs needed.</div>
-    </div>
-  `;
+function dataCheckBodyHtml(issues){
+  if(!issues.length) return `<div class="hint" style="margin:0;">✓ Every logged liability payment correctly links to a real transaction. No repairs needed.</div>`;
   return `
-    <div class="card" style="margin-bottom:16px;">
-      <div class="section-title" style="margin-bottom:8px;">Data check</div>
       <div class="hint" style="margin-bottom:12px;">Found ${issues.length} liability payment${issues.length>1?'s':''} whose linked transaction doesn't actually exist in the account — which is exactly why a logged payment can show up on the liability page but never reduce the account balance. Fixing this creates the missing transaction now.</div>
       ${issues.map((iss,idx)=>`
         <div class="settings-item" style="margin-bottom:8px;">
@@ -3317,7 +3347,6 @@ function dataCheckCardHtml(){
           </div>
           <button class="btn sm" data-action="repairLiabilityPayment" data-idx="${idx}">Fix now</button>
         </div>`).join('')}
-    </div>
   `;
 }
 ACTIONS.repairLiabilityPayment = (t)=>{
@@ -3346,17 +3375,9 @@ ACTIONS.repairLiabilityPayment = (t)=>{
    direction, close dates), surfaced for you to confirm or dismiss.
    Never auto-applied.
    ========================================================= */
-function transferCandidatesCardHtml(){
-  const candidates = detectTransferCandidates();
-  if(!candidates.length) return `
-    <div class="card" style="margin-bottom:16px;">
-      <div class="section-title" style="margin-bottom:8px;">Possible internal transfers</div>
-      <div class="hint" style="margin:0;">No unreviewed matches right now. When you move money between your own accounts through your real bank, both sides usually import as ordinary-looking rows — matching pairs (same amount, opposite direction, close dates, different accounts) will show up here to confirm.</div>
-    </div>
-  `;
+function transferCandidatesBodyHtml(candidates){
+  if(!candidates.length) return `<div class="hint" style="margin:0;">No unreviewed matches right now. When you move money between your own accounts through your real bank, both sides usually import as ordinary-looking rows — matching pairs (same amount, opposite direction, close dates, different accounts) will show up here to confirm.</div>`;
   return `
-    <div class="card" style="margin-bottom:16px;">
-      <div class="section-title" style="margin-bottom:8px;">Possible internal transfers</div>
       <div class="hint" style="margin-bottom:12px;">Found ${candidates.length} pair${candidates.length>1?'s':''} that look like transfers between your own accounts. Confirming tags both sides as an internal transfer — not spending, not income — the same as using "Transfer funds" directly.</div>
       ${candidates.map(c=>`
         <div class="settings-item" style="margin-bottom:8px;">
@@ -3369,7 +3390,6 @@ function transferCandidatesCardHtml(){
             <button class="btn primary sm" data-action="confirmTransferCandidate" data-acca="${c.accA.id}" data-txa="${c.txA.id}" data-accb="${c.accB.id}" data-txb="${c.txB.id}">Confirm transfer</button>
           </div>
         </div>`).join('')}
-    </div>
   `;
 }
 ACTIONS.confirmTransferCandidate = (t)=>{
